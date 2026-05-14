@@ -1,0 +1,14 @@
+.venv/
+__pycache__/
+*.pyc
+*.pyo
+*.wav
+!sample.wav
+.idea/
+.vscode/
+*.log
+
+# Bundled Opus DLL — fetched at install time, not checked in.
+opus.dll
+libopus*.dll
+_hwloop_rx.wav
