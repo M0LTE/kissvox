@@ -3,3 +3,8 @@ sounddevice>=0.4.6
 numpy>=1.24
 opuslib>=3.0.1
 pynput>=1.7.6
+# pycodec2 is optional: only needed when the auto codec picker selects
+# Codec2 (i.e. running anything other than mode 1). It depends on libcodec2
+# being installed at the system level. Install separately:
+#   pip install pycodec2
+

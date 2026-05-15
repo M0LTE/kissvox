@@ -94,6 +94,14 @@ else:
     _opus_import_error = None
 
 try:
+    import pycodec2  # type: ignore
+except Exception as e:  # pragma: no cover
+    pycodec2 = None
+    _codec2_import_error = e
+else:
+    _codec2_import_error = None
+
+try:
     from pynput import keyboard as _pynput_keyboard
 except Exception:  # pragma: no cover
     _pynput_keyboard = None
@@ -110,10 +118,92 @@ TFESC = 0xDD
 
 KISS_DATA = 0x00
 KISS_TXDELAY = 0x01
+KISS_PERSIST = 0x02
+KISS_SLOTTIME = 0x03
 KISS_SETHW = 0x06
 
 # NinoTNC SETHW offset: add 16 to the mode to make it non-persistent.
 NINOTNC_SETHW_NONPERSIST = 16
+
+# Raw on-air bps for each NinoTNC mode, from wiki.oarc.uk/packet:ninotnc.
+# Used to auto-pick an Opus bitrate that fits the channel.
+NINOTNC_MODE_BPS = {
+    0: 9600,   1: 19200,  2: 9600,   3: 9600,
+    4: 4800,   5: 3600,   6: 1200,   7: 1200,
+    8: 300,    9: 600,   10: 1200,  11: 2400,
+    12: 300,  13: 300,   14: 300,
+    # 15 is the SETHW config mode; no payload bps.
+}
+
+
+def auto_opus_bitrate(mode: int) -> int:
+    """Pick an Opus bitrate that fits alongside KISS/IL2P/AX.25 framing and
+    TXDELAY in the chosen NinoTNC mode. Targets ~30% of raw channel bps,
+    rounded down to the nearest 500. Empirically 6 kbps works on mode 1
+    (19200 bps), i.e. ~31%, so this preserves that headroom across modes."""
+    raw = NINOTNC_MODE_BPS.get(mode)
+    if raw is None:
+        return 6000
+    target = int(raw * 0.30)
+    target = int(round(target / 500.0)) * 500  # nearest 500 (so mode 1 -> 6000)
+    return max(500, target)
+
+
+# Codec2 mode bps values supported by pycodec2 (which keys its internal
+# _MODES dict by bps). 700 is the 700C variant in current libcodec2.
+CODEC2_MODE_CONSTANTS = {3200, 2400, 1600, 1400, 1300, 1200, 700}
+CODEC2_AUTO_MODES_BPS = (3200, 2400, 1600, 1400, 1300, 1200, 700)  # high to low
+
+
+def auto_codec2_mode(mode: int) -> int:
+    """Pick the highest Codec2 mode bps that comfortably fits the channel.
+    Codec2's 40 ms frames keep per-packet overhead low, so we allow ~35%
+    of raw bps. Falls back to 700C if nothing fits."""
+    raw = NINOTNC_MODE_BPS.get(mode)
+    if raw is None:
+        return 1200
+    target = int(raw * 0.35)
+    for c2 in CODEC2_AUTO_MODES_BPS:
+        if c2 <= target:
+            return c2
+    return 700
+
+
+def auto_pick_codec(mode: int) -> tuple[str, int]:
+    """Return (codec_name, codec_param) for the chosen NinoTNC mode,
+    derived empirically from closed-loop testing across two cross-wired
+    NinoTNCs (see loop_test_out/). Each pick is the highest-scoring
+    config that delivered ≥90% RX coverage on an 8-second clip — i.e.
+    won't randomly drop chunks of speech.
+
+    Summary:
+      - raw >= 9600 (modes 0, 1, 2, 3): Opus 6000 — score ~0.73-0.75, 91-94% rx
+      - raw 4800 (mode 4): Opus 4500 — score 0.545, 91% rx (Opus 6000
+        saturates this channel to 75% rx and is dropped)
+      - raw 3600 (mode 5): Codec2 1200 — score 0.297, 97% rx (any Opus
+        config falls below 90% here)
+      - raw <= 2400 (modes 6+): Codec2 700 — score 0.18, 97-100% rx.
+        Mode 6 is the bandwidth edge for intelligibility; modes 7+ are
+        below the 90% threshold even with this pick and aren't
+        recommended for actual voice use (mode 7 specifically suffers
+        from IL2P-without-CRC corrupting our packet magic byte)."""
+    raw = NINOTNC_MODE_BPS.get(mode)
+    if raw is None:
+        return ("opus", 6000)
+    if raw >= 9600:
+        return ("opus", 6000)
+    if raw >= 4800:
+        return ("opus", 4500)
+    if raw >= 3600:
+        return ("codec2", 1200)
+    return ("codec2", 700)
+
+
+# Modes that delivered ≥90% RX coverage with their auto-pick config in
+# closed-loop testing. Other modes still get a best-effort pick but
+# voice intelligibility is marginal-to-none — we warn the user at
+# startup.
+RELIABLE_MODES = frozenset({0, 1, 2, 3, 4, 5, 6})
 
 
 def kiss_encode(cmd: int, payload: bytes, port: int = 0) -> bytes:
@@ -394,6 +484,20 @@ class SpeakerSink(AudioSink):
         self._stream.close()
 
 
+def _pace_to_deadline(deadline: float) -> None:
+    """Sleep until *deadline* (perf_counter seconds). Windows' time.sleep
+    is granular to ~15.6 ms, so we sleep most of the way then busy-wait
+    the final 2 ms to avoid systematically lagging real-time."""
+    now = time.perf_counter()
+    if now >= deadline:
+        return
+    coarse = deadline - now - 0.002
+    if coarse > 0:
+        time.sleep(coarse)
+    while time.perf_counter() < deadline:
+        pass
+
+
 class ToneSource(AudioSource):
     """Sine-wave source for closed-loop testing."""
 
@@ -410,6 +514,7 @@ class ToneSource(AudioSource):
         silence = bytes(SAMPLES_PER_FRAME * 2)
         self._frames += [silence] * 10
         self._exhausted_at: Optional[float] = None
+        self._start: Optional[float] = None
 
     def get_frame(self) -> Optional[bytes]:
         if self._idx >= len(self._frames):
@@ -417,9 +522,11 @@ class ToneSource(AudioSource):
                 self._exhausted_at = time.time()
             return None
         f = self._frames[self._idx]
+        # Deadline-paced so we don't lag real-time on Windows.
+        if self._start is None:
+            self._start = time.perf_counter()
+        _pace_to_deadline(self._start + (self._idx + 1) * (FRAME_DURATION_MS / 1000.0))
         self._idx += 1
-        # Pace ourselves at real-time so packet timing matches a real mic.
-        time.sleep(FRAME_DURATION_MS / 1000.0)
         return f
 
 
@@ -443,13 +550,18 @@ class WavFileSource(AudioSource):
             src = np.interp(xp, np.arange(len(src)), src.astype(np.float32)).astype(np.int16)
         self._samples = src
         self._idx = 0
+        self._frame_count = 0
+        self._start: Optional[float] = None
 
     def get_frame(self) -> Optional[bytes]:
         if self._idx + SAMPLES_PER_FRAME > len(self._samples):
             return None
         out = self._samples[self._idx : self._idx + SAMPLES_PER_FRAME].tobytes()
         self._idx += SAMPLES_PER_FRAME
-        time.sleep(FRAME_DURATION_MS / 1000.0)
+        if self._start is None:
+            self._start = time.perf_counter()
+        self._frame_count += 1
+        _pace_to_deadline(self._start + self._frame_count * (FRAME_DURATION_MS / 1000.0))
         return out
 
     def close(self) -> None:
@@ -496,6 +608,138 @@ def build_source(spec: str, device: Optional[str]) -> AudioSource:
     if spec.startswith("wav:"):
         return WavFileSource(spec[4:])
     raise ValueError(f"unknown source spec: {spec}")
+
+
+class AudioCodec:
+    """Abstracts Opus vs Codec2. The TX feeds 20 ms@48 k int16 PCM frames
+    into encode(); when a codec frame is ready (immediately for Opus, every
+    other call for Codec2's 40 ms framing) it returns the encoded bytes.
+    decode() returns one or more 20 ms@48 k PCM frames per encoded frame."""
+
+    name: str = "abstract"
+    frame_duration_ms: int = FRAME_DURATION_MS
+
+    def encode(self, pcm_20ms_48k: bytes) -> Optional[bytes]:
+        raise NotImplementedError
+
+    def decode(self, encoded: bytes) -> list[bytes]:
+        raise NotImplementedError
+
+    def decode_lost(self) -> list[bytes]:
+        raise NotImplementedError
+
+
+class OpusCodec(AudioCodec):
+    frame_duration_ms = FRAME_DURATION_MS  # 20
+
+    def __init__(self, bitrate: int) -> None:
+        if opuslib is None:
+            raise RuntimeError(f"opuslib not available: {_opus_import_error}")
+        self.name = f"opus-{bitrate}"
+        self.bitrate = bitrate
+        self._enc = opuslib.Encoder(SAMPLE_RATE, 1, opuslib.APPLICATION_VOIP)
+        self._enc.bitrate = bitrate
+        try:
+            self._enc._set_vbr(0)
+        except AttributeError:
+            try:
+                from opuslib.api import encoder as _enc_api, ctl as _ctl
+                _enc_api.encoder_ctl(self._enc._state, _ctl.set_vbr, 0)
+            except Exception as e:
+                logging.warning("could not disable VBR: %s", e)
+        self._dec = opuslib.Decoder(SAMPLE_RATE, 1)
+
+    def encode(self, pcm: bytes) -> Optional[bytes]:
+        return self._enc.encode(pcm, SAMPLES_PER_FRAME)
+
+    def decode(self, encoded: bytes) -> list[bytes]:
+        return [self._dec.decode(encoded, SAMPLES_PER_FRAME, decode_fec=False)]
+
+    def decode_lost(self) -> list[bytes]:
+        try:
+            return [self._dec.decode(None, SAMPLES_PER_FRAME, decode_fec=False)]
+        except Exception:
+            return [bytes(SAMPLES_PER_FRAME * 2)]
+
+
+CODEC2_RATE = 8000
+
+
+def _resample_int16(src: np.ndarray, dst_len: int) -> np.ndarray:
+    """Linear-interp resample of an int16 mono array. Aliasing-prone but
+    fine for voice in the 300–3400 Hz range."""
+    if len(src) == dst_len:
+        return src
+    xp = np.linspace(0, len(src) - 1, dst_len)
+    return np.interp(xp, np.arange(len(src)), src.astype(np.float32)).astype(np.int16)
+
+
+class Codec2Codec(AudioCodec):
+    """Codec2 wrapper. Frame duration is mode-dependent: 3200/2400 use 20 ms
+    frames (160 samples@8 k), everything else uses 40 ms (320 samples@8 k).
+    We buffer host-side 20 ms@48 k PCM frames as needed to feed one codec
+    frame, and on decode emit the matching number of 20 ms@48 k chunks."""
+
+    def __init__(self, mode_bps: int) -> None:
+        if pycodec2 is None:
+            raise RuntimeError(
+                f"pycodec2 not available: {_codec2_import_error}. "
+                "Try: pip install pycodec2 (needs libcodec2). On Windows, "
+                "WSL or a manually built libcodec2.dll is currently the path."
+            )
+        if mode_bps not in CODEC2_MODE_CONSTANTS:
+            raise ValueError(f"unsupported Codec2 mode: {mode_bps} bps")
+        self.name = f"codec2-{mode_bps}"
+        self.mode_bps = mode_bps
+        # pycodec2's __cinit__ takes the bps value directly (3200, 2400, ...,
+        # 700) and looks up the libcodec2 mode enum internally.
+        self._c2 = pycodec2.Codec2(mode_bps)
+        # Ask the codec how many 8 kHz samples make up one frame, derive
+        # everything else from that. 3200/2400 = 160 (20 ms), others = 320 (40 ms).
+        self._codec_samples_per_frame = self._c2.samples_per_frame()
+        self._codec_frame_ms = self._codec_samples_per_frame * 1000 // CODEC2_RATE
+        self._host_frames_per_codec_frame = self._codec_frame_ms // FRAME_DURATION_MS  # 1 or 2
+        self.frame_duration_ms = self._codec_frame_ms
+        self._encode_buf: list[bytes] = []
+
+    def encode(self, pcm_20ms_48k: bytes) -> Optional[bytes]:
+        self._encode_buf.append(pcm_20ms_48k)
+        if len(self._encode_buf) < self._host_frames_per_codec_frame:
+            return None
+        joined = np.frombuffer(b"".join(self._encode_buf), dtype=np.int16)
+        self._encode_buf = []
+        ds = _resample_int16(joined, self._codec_samples_per_frame)
+        out = self._c2.encode(ds)
+        return bytes(out)
+
+    def decode(self, encoded: bytes) -> list[bytes]:
+        decoded = self._c2.decode(encoded)
+        if isinstance(decoded, np.ndarray):
+            arr = decoded if decoded.dtype == np.int16 else decoded.astype(np.int16)
+        else:
+            arr = np.frombuffer(decoded, dtype=np.int16)
+        # Codec produces _codec_samples_per_frame samples @ 8 k. Upsample
+        # to host_frames_per_codec_frame × 20 ms@48 k.
+        upsampled_len = self._host_frames_per_codec_frame * SAMPLES_PER_FRAME
+        us = _resample_int16(arr, upsampled_len)
+        return [
+            us[i * SAMPLES_PER_FRAME : (i + 1) * SAMPLES_PER_FRAME].tobytes()
+            for i in range(self._host_frames_per_codec_frame)
+        ]
+
+    def decode_lost(self) -> list[bytes]:
+        # pycodec2 doesn't reliably expose Codec2's internal PLC. Emit
+        # silence frames matching the codec's frame duration.
+        silence = bytes(SAMPLES_PER_FRAME * 2)
+        return [silence] * self._host_frames_per_codec_frame
+
+
+def build_codec(name: str, param: int) -> AudioCodec:
+    if name == "opus":
+        return OpusCodec(param)
+    if name == "codec2":
+        return Codec2Codec(param)
+    raise ValueError(f"unknown codec: {name}")
 
 
 def build_sink(spec: str, device: Optional[str]) -> AudioSink:
@@ -641,24 +885,21 @@ class TxStats:
 def tx_loop(
     ser: serial.Serial,
     source: AudioSource,
-    encoder,  # opuslib.Encoder
+    codec: AudioCodec,
     ptt: PttBase,
-    bitrate: int,
     frames_per_packet: int,
     stop_event: threading.Event,
     stats: TxStats,
     wrap_ax25: bool = False,
 ) -> None:
-    """Pull PCM from *source*, encode Opus when PTT is active, send KISS Data."""
+    """Pull PCM from *source*, encode when PTT is active, send KISS Data."""
     seq = 0
     frame_buf: list[bytes] = []
-    nominal_bpf = bitrate // 8 // (1000 // FRAME_DURATION_MS)
     logging.info(
-        "tx: opus %d bps (~%d bytes/frame nominal, VBR); %d frames per KISS packet (%d ms)",
-        bitrate,
-        nominal_bpf,
+        "tx: codec %s; %d codec frames per KISS packet (%d ms)",
+        codec.name,
         frames_per_packet,
-        frames_per_packet * FRAME_DURATION_MS,
+        frames_per_packet * codec.frame_duration_ms,
     )
 
     while not stop_event.is_set():
@@ -666,7 +907,7 @@ def tx_loop(
         if pcm is None:
             # Source exhausted (tone/wav) — flush any partial packet and idle.
             if frame_buf and ptt.is_active():
-                _flush(ser, seq, frame_buf, stats)
+                _flush(ser, seq, frame_buf, stats, wrap_ax25=wrap_ax25)
                 seq = (seq + 1) & 0xFF
                 frame_buf = []
             time.sleep(0.01)
@@ -678,14 +919,15 @@ def tx_loop(
                 frame_buf = []
             continue
 
-        # Flush a partial packet that sat through the end-of-source path above.
-        if pcm is None:
+        try:
+            encoded = codec.encode(pcm)
+        except Exception as e:
+            logging.error("%s encode failed: %s", codec.name, e)
             continue
 
-        try:
-            encoded = encoder.encode(pcm, SAMPLES_PER_FRAME)
-        except Exception as e:
-            logging.error("opus encode failed: %s", e)
+        # Codec may buffer internally (Codec2 pairs 2× 20 ms PCM frames into
+        # one 40 ms codec frame); only push on actual output.
+        if encoded is None:
             continue
 
         frame_buf.append(encoded)
@@ -713,12 +955,12 @@ def _flush(ser: serial.Serial, seq: int, frames: list[bytes], stats: TxStats, wr
 def rx_loop(
     ser: serial.Serial,
     sink: AudioSink,
-    decoder,  # opuslib.Decoder
+    codec: AudioCodec,
     stop_event: threading.Event,
     stats: RxStats,
     wrap_ax25: bool = False,
 ) -> None:
-    """Read KISS frames; decode Opus into the sink."""
+    """Read KISS frames; decode into the sink."""
     kiss = KissDecoder()
     while not stop_event.is_set():
         try:
@@ -746,29 +988,25 @@ def rx_loop(
             seq, frames = unpacked
             stats.packets += 1
 
-            # Sequence-gap detection: feed PLC for missing packets.
+            # Sequence-gap detection: emit codec PLC for each missing codec frame.
             if stats.last_seq is not None:
                 expected = (stats.last_seq + 1) & 0xFF
                 gap = (seq - expected) & 0xFF
                 if 0 < gap < 64:  # reasonable lookahead; ignore wild jumps
                     stats.seq_gaps += gap
                     for _ in range(gap):
-                        # One PLC call per packet's worth of frames.
                         for _ in range(len(frames)):
-                            try:
-                                plc_pcm = decoder.decode(None, SAMPLES_PER_FRAME, decode_fec=False)
+                            for plc_pcm in codec.decode_lost():
                                 sink.put_frame(plc_pcm)
-                            except Exception:
-                                sink.put_frame(None)
             stats.last_seq = seq
 
             for frame in frames:
                 try:
-                    pcm = decoder.decode(frame, SAMPLES_PER_FRAME, decode_fec=False)
-                    sink.put_frame(pcm)
+                    for pcm in codec.decode(frame):
+                        sink.put_frame(pcm)
                     stats.audio_frames += 1
                 except Exception as e:
-                    logging.debug("opus decode failed: %s", e)
+                    logging.debug("%s decode failed: %s", codec.name, e)
                     sink.put_frame(None)
 
 
@@ -799,14 +1037,30 @@ def reporter(
         )
 
 
-def send_kiss_setup(ser: serial.Serial, mode: int, txdelay_ms: int) -> None:
-    # TXDELAY (units of 10 ms).
+def send_kiss_setup(
+    ser: serial.Serial,
+    mode: int,
+    txdelay_ms: int,
+    persist: int,
+    slottime_ms: int,
+) -> None:
+    # TXDELAY (units of 10 ms). 0 = transmit data immediately after PTT.
     txdelay_units = max(0, min(255, txdelay_ms // 10))
     ser.write(kiss_encode(KISS_TXDELAY, bytes([txdelay_units])))
-    # NinoTNC SETHW with +16 for non-persistent.
+    # PERSIST. 255 ≈ p=1.0: transmit as soon as the channel is clear.
+    persist_byte = max(0, min(255, persist))
+    ser.write(kiss_encode(KISS_PERSIST, bytes([persist_byte])))
+    # SlotTime (units of 10 ms). Back-off granularity for p-persistent CSMA;
+    # mostly moot when PERSIST=255.
+    slottime_units = max(0, min(255, slottime_ms // 10))
+    ser.write(kiss_encode(KISS_SLOTTIME, bytes([slottime_units])))
+    # NinoTNC SETHW with +16 for non-persistent (no NVRAM write).
     mode_byte = (mode + NINOTNC_SETHW_NONPERSIST) & 0xFF
     ser.write(kiss_encode(KISS_SETHW, bytes([mode_byte])))
-    logging.info("kiss setup sent: TXDELAY=%dms, SETHW mode=%d (+16 nonpersist)", txdelay_ms, mode)
+    logging.info(
+        "kiss setup sent: TXDELAY=%dms, PERSIST=%d, SlotTime=%dms, SETHW mode=%d (+16 nonpersist)",
+        txdelay_ms, persist_byte, slottime_ms, mode,
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -820,9 +1074,37 @@ def main(argv: Optional[list[str]] = None) -> int:
     ap.add_argument("--baud", type=int, default=57600)
     ap.add_argument("--mode", type=int, default=1)
     ap.add_argument("--no-set-mode", action="store_true")
-    ap.add_argument("--txdelay-ms", type=int, default=50)
-    ap.add_argument("--bitrate", type=int, default=6000)
-    ap.add_argument("--frames-per-packet", type=int, default=10)
+    ap.add_argument("--txdelay-ms", type=int, default=0,
+                    help="KISS TXDELAY in ms (default 0). NinoTNC generates its own preamble.")
+    ap.add_argument("--persist", type=int, default=255,
+                    help="KISS PERSIST byte 0-255 (default 255 ~ p=1.0, TX as soon as channel clears).")
+    ap.add_argument("--slottime-ms", type=int, default=100,
+                    help="KISS SlotTime in ms (default 100). Barely matters with PERSIST=255.")
+    ap.add_argument(
+        "--codec",
+        choices=["auto", "opus", "codec2"],
+        default="auto",
+        help="Audio codec. Default: auto (Opus for mode 1, Codec2 for narrower modes).",
+    )
+    ap.add_argument(
+        "--bitrate",
+        type=int,
+        default=None,
+        help="Opus bitrate in bps (when --codec=opus). Default: auto, ~30%% of mode bps.",
+    )
+    ap.add_argument(
+        "--codec2-mode",
+        type=int,
+        default=None,
+        choices=sorted(CODEC2_MODE_CONSTANTS),
+        help="Codec2 mode bps (when --codec=codec2). Default: auto from --mode.",
+    )
+    ap.add_argument(
+        "--frames-per-packet",
+        type=int,
+        default=None,
+        help="Codec frames per KISS packet. Default: auto, targeting ~200 ms.",
+    )
     ap.add_argument("--input", default="mic")
     ap.add_argument("--output", default="speaker")
     ap.add_argument("--ptt", choices=["space", "toggle", "cli", "always"], default="space")
@@ -832,6 +1114,8 @@ def main(argv: Optional[list[str]] = None) -> int:
     ap.add_argument("--list-devices", action="store_true")
     ap.add_argument("--report", action="store_true")
     ap.add_argument("--ax25", action="store_true", help="wrap each audio packet in an AX.25 UI frame (for interop with AX.25 receivers; not needed modem-to-modem)")
+    ap.add_argument("--max-duration", type=float, default=None,
+                    help="Auto-shut-down cleanly after N seconds (for harness/scripting; drains serial buffer before exit).")
     ap.add_argument("-v", "--verbose", action="store_true")
     args = ap.parse_args(argv)
 
@@ -848,11 +1132,6 @@ def main(argv: Optional[list[str]] = None) -> int:
         print(sd.query_devices())
         return 0
 
-    if opuslib is None:
-        print(f"opuslib not available: {_opus_import_error}", file=sys.stderr)
-        print("Try: pip install opuslib", file=sys.stderr)
-        return 1
-
     if not args.port:
         print("--port is required (unless --list-devices)", file=sys.stderr)
         return 2
@@ -860,27 +1139,64 @@ def main(argv: Optional[list[str]] = None) -> int:
     if args.auto_tx:
         args.ptt = "always"
 
-    encoder = opuslib.Encoder(SAMPLE_RATE, 1, opuslib.APPLICATION_VOIP)
-    encoder.bitrate = args.bitrate
-    # CBR keeps frame size predictable.
-    try:
-        encoder._set_vbr(0)
-    except AttributeError:
-        # opuslib python wrapper API drift; try the ctl interface.
-        try:
-            from opuslib.api import encoder as _enc_api, ctl as _ctl
-            _enc_api.encoder_ctl(encoder._state, _ctl.set_vbr, 0)
-        except Exception as e:
-            logging.warning("could not disable VBR: %s", e)
+    # Resolve codec + per-codec parameter.
+    raw_bps = NINOTNC_MODE_BPS.get(args.mode)
+    if args.codec == "auto":
+        codec_name, auto_param = auto_pick_codec(args.mode)
+        logging.info(
+            "auto codec: %s for mode %d (%s raw channel bps)",
+            codec_name, args.mode, raw_bps if raw_bps is not None else "unknown",
+        )
+    else:
+        codec_name = args.codec
+        auto_param = (
+            auto_opus_bitrate(args.mode) if codec_name == "opus"
+            else auto_codec2_mode(args.mode)
+        )
 
-    decoder = opuslib.Decoder(SAMPLE_RATE, 1)
+    if codec_name == "opus":
+        codec_param = args.bitrate if args.bitrate is not None else auto_param
+        if codec_param < 4000:
+            # Opus accepts down to 500 bps and shifts into SILK narrowband,
+            # but quality falls off a cliff below ~4 kbps. 6 kbps is the
+            # conventional "clean voice" floor; 4-6 kbps still intelligible.
+            logging.warning(
+                "Opus bitrate %d bps is well below the practical voice "
+                "floor (~4000 bps); speech may not be intelligible",
+                codec_param,
+            )
+    else:  # codec2
+        codec_param = args.codec2_mode if args.codec2_mode is not None else auto_param
+        if raw_bps is not None and codec_param > raw_bps * 0.5:
+            logging.warning(
+                "Codec2 %d bps uses >50%% of mode %d's %d bps raw channel; "
+                "expect dropouts under any framing overhead",
+                codec_param, args.mode, raw_bps,
+            )
+
+    try:
+        codec = build_codec(codec_name, codec_param)
+    except RuntimeError as e:
+        print(str(e), file=sys.stderr)
+        return 1
+    logging.info("codec: %s (%d ms frame)", codec.name, codec.frame_duration_ms)
+
+    if args.mode not in RELIABLE_MODES:
+        logging.warning(
+            "mode %d is below the 90%%-RX-coverage bar in closed-loop testing -- "
+            "expect dropped speech or silence. Use mode 1-5 for actual voice.",
+            args.mode,
+        )
+
+    if args.frames_per_packet is None:
+        args.frames_per_packet = max(1, 200 // codec.frame_duration_ms)
 
     # Open serial port. Short read timeout so the rx loop can poll the stop flag.
     ser = serial.Serial(args.port, baudrate=args.baud, timeout=0.1, write_timeout=2.0)
     try:
         if not args.no_set_mode:
-            send_kiss_setup(ser, args.mode, args.txdelay_ms)
-            time.sleep(0.5)  # let modem settle after SETHW
+            send_kiss_setup(ser, args.mode, args.txdelay_ms, args.persist, args.slottime_ms)
+            time.sleep(0.15)  # let modem settle after SETHW (was 0.5; empirically 0.1+ works)
 
         source = build_source(args.input, args.input_device)
         sink = build_sink(args.output, args.output_device)
@@ -893,12 +1209,12 @@ def main(argv: Optional[list[str]] = None) -> int:
 
         wrap = args.ax25
         # RX is unconditional; TX runs only if source != null.
-        threads.append(threading.Thread(target=rx_loop, args=(ser, sink, decoder, stop, rx_stats, wrap), daemon=True))
+        threads.append(threading.Thread(target=rx_loop, args=(ser, sink, codec, stop, rx_stats, wrap), daemon=True))
         if not isinstance(source, NullSource):
             threads.append(
                 threading.Thread(
                     target=tx_loop,
-                    args=(ser, source, encoder, ptt, args.bitrate, args.frames_per_packet, stop, tx_stats, wrap),
+                    args=(ser, source, codec, ptt, args.frames_per_packet, stop, tx_stats, wrap),
                     daemon=True,
                 )
             )
@@ -918,8 +1234,12 @@ def main(argv: Optional[list[str]] = None) -> int:
             print("continuous TX; Ctrl+C to quit", file=sys.stderr)
 
         try:
+            deadline = time.time() + args.max_duration if args.max_duration else None
             while True:
                 time.sleep(0.5)
+                if deadline is not None and time.time() >= deadline:
+                    print("\nmax-duration reached; shutting down", file=sys.stderr)
+                    break
         except KeyboardInterrupt:
             print("\nshutting down", file=sys.stderr)
         finally:
@@ -949,6 +1269,14 @@ def main(argv: Optional[list[str]] = None) -> int:
         )
         return 0
     finally:
+        try:
+            # Block until any bytes still in the OS write buffer have been
+            # handed to the device. Important when --max-duration is used:
+            # without this, the trailing 1-4 s of audio packets sit in the
+            # buffer and get discarded by ser.close().
+            ser.flush()
+        except Exception:
+            pass
         try:
             ser.close()
         except Exception:

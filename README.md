@@ -15,12 +15,21 @@ mic  →  Opus encode  →  KISS Data frames  →  NinoTNC  →  radio TX
 speakers  ←  Opus decode  ←  KISS Data frames  ←  NinoTNC  ←  radio RX
 ```
 
-- **Codec**: Opus, 6 kbps CBR by default. 20 ms frames; we pack 10 per
-  KISS packet, so end-to-end audio latency is ~200 ms plus TXDELAY plus
-  the radio's key-up.
-- **Modem mode**: NinoTNC mode 1 (19200 4FSK) by default. Mode 0
-  (9600 GFSK) and mode 2 (9600 GFSK IL2P+CRC) also work — set with
-  `--mode`. Plenty of headroom for 6 kbps audio plus packet overhead.
+- **Codec**: auto-picked from the NinoTNC mode, based on closed-loop
+  testing of all 15 modes through two cross-wired NinoTNCs (see
+  `loop_test.py` and the table below). The short version: **Opus 6000
+  for modes 0–3**, Opus 4500 for mode 4, Codec2 1200 for mode 5, Codec2
+  700 for everything narrower (best-effort; voice is marginal). Each
+  pick is the highest-quality config that delivered ≥90% RX coverage in
+  testing. Override with `--codec`, `--bitrate`, or `--codec2-mode`.
+  Codec2 needs `pip install pycodec2` plus a working `libcodec2`; on
+  Windows that currently means WSL or a hand-built DLL.
+- **Modem mode**: NinoTNC mode 1 (19200 4FSK IL2Pc) by default — the
+  highest-bandwidth mode and the only one with comfortable headroom for
+  Opus 6000. Mode is always sent with the +16 non-persistent offset so
+  we don't wear out the TNC's NVRAM. See
+  [wiki.oarc.uk/packet:ninotnc](https://wiki.oarc.uk/packet:ninotnc) for
+  the full mode table.
 - **Transport**: plain KISS Data (command 0x00), port 0. No AX.25, no
   ACKMODE. Audio is a lossy stream — drop a packet, move on. NinoTNCs
   pass arbitrary KISS Data through without requiring AX.25 framing; if
@@ -92,9 +101,15 @@ RX stats (frames received, sequence-number gaps).
 --baud BAUD              serial baud (default 57600)
 --mode N                 NinoTNC mode 0-15 (default 1 = 19200 4FSK)
 --no-set-mode            skip sending SETHW at startup
---txdelay-ms MS          KISS TXDELAY, ms (default 50)
---bitrate BPS            Opus bitrate (default 6000)
---frames-per-packet N    Opus frames per KISS packet (default 10 = 200ms)
+--txdelay-ms MS          KISS TXDELAY, ms (default 0; NinoTNC self-preambles)
+--persist N              KISS PERSIST 0-255 (default 255 ≈ p=1.0)
+--slottime-ms MS         KISS SlotTime, ms (default 100)
+--codec {auto,opus,codec2}
+                         codec selection (default: auto from --mode)
+--bitrate BPS            Opus bitrate (default: auto, ~30% of mode bps)
+--codec2-mode BPS        Codec2 mode bps: 3200/2400/1600/1400/1300/1200/700
+                         (default: auto from --mode)
+--frames-per-packet N    codec frames per KISS packet (default: auto, ~200 ms)
 --input SOURCE           mic | tone:HZ:SECS | wav:PATH | null
 --output SINK            speaker | wav:PATH | null
 --ptt {space,toggle,cli,always}
@@ -111,6 +126,58 @@ RX stats (frames received, sequence-number gaps).
 --report                 print per-second RX stats
 -v, --verbose            verbose logging
 ```
+
+## Per-mode behaviour
+
+Measured by `loop_test.py` running `sample.wav` through one NinoTNC, an
+audio cross-wire, and the second NinoTNC back to a WAV — then scoring
+the captured WAV against the source with normalised cross-correlation
+(higher is closer; Opus passthrough caps around 0.75, Codec2 around
+0.30). Each auto pick below is the highest-scoring config that
+delivered ≥90% RX coverage in testing — anything that dropped chunks
+of speech is rejected as a shipping default.
+
+| Mode | Raw bps | Auto pick | Score | RX coverage | Notes |
+|------|---------|-----------|-------|-------------|-------|
+| 0 | 9600 GFSK AX.25 | opus:6000 | 0.75 | 90% | NinoTNC passes raw KISS Data; no `--ax25` needed |
+| 1 | 19200 4FSK IL2Pc | opus:6000 | 0.75 | 100% | default; best mode |
+| 2 | 9600 GFSK IL2Pc | opus:6000 | 0.75 | 100% | indistinguishable from mode 1 |
+| 3 | 9600 4FSK IL2Pc | opus:6000 | 0.75 | 100% | indistinguishable from mode 1 |
+| 4 | 4800 GFSK IL2Pc | opus:4500 | 0.55 | 100% | Opus 6000 saturates this channel and is rejected |
+| 5 | 3600 QPSK IL2Pc | codec2:1200 | 0.32 | 100% | no Opus config stays at ≥90% here; Codec2 takes over |
+| 6 | 1200 AFSK AX.25 | codec2:700 | 0.18 | 100% | bottom of the reliable range; low quality but continuous |
+| 7 | 1200 AFSK IL2P | codec2:700 (best-effort) | 0.10 | ~50% | **unreliable**: IL2P (no CRC) lets corrupted bytes through; our magic-byte filter drops the garbage. Would need an app-layer CRC to fix |
+| 8 | 300 BPSK IL2Pc | codec2:700 (best-effort) | 0 | 0% | **infeasible** — 300 bps raw is below Codec2's lowest mode + framing overhead |
+| 9 | 600 QPSK IL2Pc | codec2:700 (best-effort) | 0 | 0% | **infeasible** |
+| 10 | 1200 BPSK IL2Pc | codec2:700 (best-effort) | 0 | 0% | **infeasible** for our framing |
+| 11 | 2400 QPSK IL2Pc | codec2:700 (best-effort) | varies | varies | unreliable; sometimes carries fragmentary audio, sometimes nothing |
+| 12 | 300 AFSK AX.25 | codec2:700 (best-effort) | 0 | 0% | **infeasible** |
+| 13 | 300 AFSK IL2P | codec2:700 (best-effort) | 0 | 0% | **infeasible** |
+| 14 | 300 AFSK IL2Pc | codec2:700 (best-effort) | 0 | 0% | **infeasible** |
+
+Modes 0–6 are the "shipping" set — each delivers ≥90% RX coverage with
+its auto pick. Modes 7–14 receive a best-effort Codec2 700 config but
+voice intelligibility ranges from poor to none; running in those modes
+emits a warning at startup.
+
+### Audio samples
+
+30 seconds of [`sample.wav`](sample.wav) passed through one NinoTNC, an
+audio cross-wire, the second NinoTNC, and back to disk — captured with
+`loop_test.py --modes 0-7 --duration 30`. Source is mono 16-bit 44.1
+kHz; received WAVs are mono 16-bit 48 kHz (codec resampled).
+
+| Mode | Auto pick | Score | Received WAV |
+|------|-----------|-------|--------------|
+| — (source) | — | — | [sample.wav](sample.wav) |
+| 0 | opus:6000 | 0.748 | [samples/rx_mode_00.wav](samples/rx_mode_00.wav) |
+| 1 | opus:6000 | 0.753 | [samples/rx_mode_01.wav](samples/rx_mode_01.wav) |
+| 2 | opus:6000 | 0.753 | [samples/rx_mode_02.wav](samples/rx_mode_02.wav) |
+| 3 | opus:6000 | 0.753 | [samples/rx_mode_03.wav](samples/rx_mode_03.wav) |
+| 4 | opus:4500 | 0.543 | [samples/rx_mode_04.wav](samples/rx_mode_04.wav) |
+| 5 | codec2:1200 | 0.305 | [samples/rx_mode_05.wav](samples/rx_mode_05.wav) |
+| 6 | codec2:700 | 0.178 | [samples/rx_mode_06.wav](samples/rx_mode_06.wav) |
+| 7 | codec2:700 (best-effort) | 0.099 | [samples/rx_mode_07.wav](samples/rx_mode_07.wav) — mostly dropouts |
 
 ## Known limits
 
