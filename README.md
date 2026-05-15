@@ -162,22 +162,23 @@ emits a warning at startup.
 
 ### Audio samples
 
-30 seconds of [`sample.wav`](sample.wav) passed through one NinoTNC, an
-audio cross-wire, the second NinoTNC, and back to disk — captured with
+30 seconds of the source WAV passed through one NinoTNC, an audio
+cross-wire, the second NinoTNC, and back to disk — captured with
 `loop_test.py --modes 0-7 --duration 30`. Source is mono 16-bit 44.1
-kHz; received WAVs are mono 16-bit 48 kHz (codec resampled).
+kHz; received WAVs are mono 16-bit 48 kHz (codec resampled). Links go
+to the raw file so your browser plays them directly.
 
 | Mode | Auto pick | Score | Received WAV |
 |------|-----------|-------|--------------|
-| — (source) | — | — | [sample.wav](sample.wav) |
-| 0 | opus:6000 | 0.748 | [samples/rx_mode_00.wav](samples/rx_mode_00.wav) |
-| 1 | opus:6000 | 0.753 | [samples/rx_mode_01.wav](samples/rx_mode_01.wav) |
-| 2 | opus:6000 | 0.753 | [samples/rx_mode_02.wav](samples/rx_mode_02.wav) |
-| 3 | opus:6000 | 0.753 | [samples/rx_mode_03.wav](samples/rx_mode_03.wav) |
-| 4 | opus:4500 | 0.543 | [samples/rx_mode_04.wav](samples/rx_mode_04.wav) |
-| 5 | codec2:1200 | 0.305 | [samples/rx_mode_05.wav](samples/rx_mode_05.wav) |
-| 6 | codec2:700 | 0.178 | [samples/rx_mode_06.wav](samples/rx_mode_06.wav) |
-| 7 | codec2:700 (best-effort) | 0.099 | [samples/rx_mode_07.wav](samples/rx_mode_07.wav) — mostly dropouts |
+| — (source) | — | — | [sample.wav](https://github.com/M0LTE/kissvox/raw/refs/heads/main/sample.wav) |
+| 0 | opus:6000 | 0.748 | [rx_mode_00.wav](https://github.com/M0LTE/kissvox/raw/refs/heads/main/samples/rx_mode_00.wav) |
+| 1 | opus:6000 | 0.753 | [rx_mode_01.wav](https://github.com/M0LTE/kissvox/raw/refs/heads/main/samples/rx_mode_01.wav) |
+| 2 | opus:6000 | 0.753 | [rx_mode_02.wav](https://github.com/M0LTE/kissvox/raw/refs/heads/main/samples/rx_mode_02.wav) |
+| 3 | opus:6000 | 0.753 | [rx_mode_03.wav](https://github.com/M0LTE/kissvox/raw/refs/heads/main/samples/rx_mode_03.wav) |
+| 4 | opus:4500 | 0.543 | [rx_mode_04.wav](https://github.com/M0LTE/kissvox/raw/refs/heads/main/samples/rx_mode_04.wav) |
+| 5 | codec2:1200 | 0.305 | [rx_mode_05.wav](https://github.com/M0LTE/kissvox/raw/refs/heads/main/samples/rx_mode_05.wav) |
+| 6 | codec2:700 | 0.178 | [rx_mode_06.wav](https://github.com/M0LTE/kissvox/raw/refs/heads/main/samples/rx_mode_06.wav) |
+| 7 | codec2:700 (best-effort) | 0.099 | [rx_mode_07.wav](https://github.com/M0LTE/kissvox/raw/refs/heads/main/samples/rx_mode_07.wav) — mostly dropouts |
 
 ## Known limits
 
