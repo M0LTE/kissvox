@@ -206,6 +206,52 @@ def auto_pick_codec(mode: int) -> tuple[str, int]:
 RELIABLE_MODES = frozenset({0, 1, 2, 3, 4, 5, 6})
 
 
+# Mode/codec announce frame. TX side optionally sends this on a control
+# channel (default NinoTNC mode 6 = 1200 AFSK AX.25, the most-likely-to-
+# work mode that doesn't need IL2P framing) so that an RX in --mode auto
+# can pick up the audio-mode parameters without out-of-band coordination.
+KISSVOX_ID_MAGIC = b"KV"
+KISSVOX_ID_VERSION = 1
+KISSVOX_ID_DST = "KSVOX"  # AX.25 destination address for the announce
+
+
+def make_id_frame(callsign: str, audio_mode: int, codec_name: str, codec_param: int) -> bytes:
+    """Build an AX.25 UI frame announcing the audio mode + codec config."""
+    codec_id = 0 if codec_name == "opus" else 1
+    info = (
+        KISSVOX_ID_MAGIC
+        + bytes([KISSVOX_ID_VERSION, audio_mode & 0x0F, codec_id])
+        + (codec_param & 0xFFFF).to_bytes(2, "big")
+    )
+    # Strip any SSID suffix in the callsign (we encode SSID separately).
+    src_base = callsign.split("-")[0]
+    src_ssid = 0
+    if "-" in callsign:
+        try:
+            src_ssid = int(callsign.split("-")[1]) & 0x0F
+        except ValueError:
+            pass
+    return wrap_ax25_ui(info, src=src_base, src_ssid=src_ssid, dst=KISSVOX_ID_DST, dst_ssid=0)
+
+
+def parse_id_frame(payload: bytes) -> Optional[tuple[str, int, str, int]]:
+    """Try to parse a KISSVOX announce frame. Returns
+    (src_callsign, audio_mode, codec_name, codec_param) or None."""
+    parsed = parse_ax25_ui(payload)
+    if parsed is None:
+        return None
+    info, src, _dst = parsed
+    if len(info) < 7 or info[:2] != KISSVOX_ID_MAGIC:
+        return None
+    if info[2] != KISSVOX_ID_VERSION:
+        return None
+    audio_mode = info[3] & 0x0F
+    codec_id = info[4]
+    codec_param = int.from_bytes(info[5:7], "big")
+    codec_name = "opus" if codec_id == 0 else "codec2"
+    return src, audio_mode, codec_name, codec_param
+
+
 def kiss_encode(cmd: int, payload: bytes, port: int = 0) -> bytes:
     """Wrap *payload* in a KISS frame for the given *cmd* on *port*."""
     hdr = (port & 0x0F) << 4 | (cmd & 0x0F)
@@ -289,6 +335,40 @@ def wrap_ax25_ui(payload: bytes, src: str = "VOICE", src_ssid: int = 0, dst: str
 
 
 AX25_HEADER_LEN = 16  # 7 + 7 + 1 + 1
+
+
+def _decode_ax25_callsign(addr7: bytes) -> str:
+    """Decode a 7-byte AX.25 address field into 'CALL' or 'CALL-N'."""
+    chars = []
+    for b in addr7[:6]:
+        c = chr(b >> 1)
+        if c != " ":
+            chars.append(c)
+    ssid = (addr7[6] >> 1) & 0x0F
+    base = "".join(chars)
+    return f"{base}-{ssid}" if ssid else base
+
+
+def parse_ax25_ui(frame: bytes) -> Optional[tuple[bytes, str, str]]:
+    """Parse a UI frame. Returns (info_field, src_callsign, dst_callsign) or
+    None if it's not a UI frame."""
+    if len(frame) < AX25_HEADER_LEN:
+        return None
+    addrs: list[bytes] = []
+    off = 0
+    while off + 7 <= len(frame):
+        addrs.append(frame[off : off + 7])
+        if frame[off + 6] & 0x01:
+            off += 7
+            break
+        off += 7
+        if off >= 7 * 8:
+            return None
+    if off + 2 > len(frame) or len(addrs) < 2:
+        return None
+    if frame[off] != 0x03 or frame[off + 1] != 0xF0:
+        return None
+    return frame[off + 2 :], _decode_ax25_callsign(addrs[1]), _decode_ax25_callsign(addrs[0])
 
 
 def unwrap_ax25_ui(frame: bytes) -> Optional[bytes]:
@@ -1063,16 +1143,98 @@ def send_kiss_setup(
     )
 
 
+def rx_auto_listen(
+    ser: serial.Serial,
+    control_mode: int,
+    txdelay_ms: int,
+    persist: int,
+    slottime_ms: int,
+) -> tuple[str, int, str, int]:
+    """Sit on *control_mode* and wait for a KISSVOX ID frame. Returns
+    (src_callsign, audio_mode, codec_name, codec_param) once one is seen.
+    Blocks until a valid frame arrives (Ctrl+C to abort)."""
+    send_kiss_setup(ser, control_mode, txdelay_ms, persist, slottime_ms)
+    time.sleep(0.15)
+    kiss = KissDecoder()
+    logging.info("auto: listening on NinoTNC mode %d for KISSVOX ID frame...", control_mode)
+    while True:
+        chunk = ser.read(1024)
+        if not chunk:
+            continue
+        for cmd, payload in kiss.feed(chunk):
+            if cmd != KISS_DATA:
+                continue
+            parsed = parse_id_frame(payload)
+            if parsed is None:
+                continue
+            return parsed
+
+
+def tx_announce_mode(
+    ser: serial.Serial,
+    callsign: str,
+    audio_mode: int,
+    codec_name: str,
+    codec_param: int,
+    control_mode: int,
+    txdelay_ms: int,
+    persist: int,
+    slottime_ms: int,
+    repeat: int = 3,
+) -> None:
+    """SETHW to control_mode, send the ID/mode announce frame *repeat*
+    times, then SETHW to audio_mode."""
+    send_kiss_setup(ser, control_mode, txdelay_ms, persist, slottime_ms)
+    time.sleep(0.15)
+    id_payload = make_id_frame(callsign, audio_mode, codec_name, codec_param)
+    framed = kiss_encode(KISS_DATA, id_payload)
+    logging.info(
+        "announce: %s -> mode %d, %s %d bps (sending %dx on mode %d)",
+        callsign, audio_mode, codec_name, codec_param, repeat, control_mode,
+    )
+    for _ in range(repeat):
+        ser.write(framed)
+        time.sleep(0.2)
+    try:
+        ser.flush()
+    except Exception:
+        pass
+    time.sleep(0.3)
+    send_kiss_setup(ser, audio_mode, txdelay_ms, persist, slottime_ms)
+    time.sleep(0.15)
+
+
 # ---------------------------------------------------------------------------
 # CLI
 # ---------------------------------------------------------------------------
+
+
+def _parse_mode_arg(s: str):
+    if s.lower() == "auto":
+        return "auto"
+    try:
+        n = int(s)
+    except ValueError:
+        raise argparse.ArgumentTypeError("--mode must be 0-15 or 'auto'")
+    if not 0 <= n <= 15:
+        raise argparse.ArgumentTypeError("--mode must be 0-15 or 'auto'")
+    return n
 
 
 def main(argv: Optional[list[str]] = None) -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--port")
     ap.add_argument("--baud", type=int, default=57600)
-    ap.add_argument("--mode", type=int, default=1)
+    ap.add_argument("--mode", type=_parse_mode_arg, default=1,
+                    help="NinoTNC mode 0-15 (default 1) or 'auto' to listen for "
+                         "a KISSVOX ID frame on --auto-listen-mode and adopt its settings.")
+    ap.add_argument("--callsign", default=None,
+                    help="Callsign for the ID/mode announce. When set on TX, "
+                         "kissvox announces audio_mode+codec on --auto-listen-mode "
+                         "as an AX.25 UI frame before starting audio.")
+    ap.add_argument("--auto-listen-mode", type=int, default=6,
+                    help="NinoTNC mode for the ID/mode announce channel (default 6, "
+                         "the most-likely-to-work 1200 AFSK AX.25 mode).")
     ap.add_argument("--no-set-mode", action="store_true")
     ap.add_argument("--txdelay-ms", type=int, default=0,
                     help="KISS TXDELAY in ms (default 0). NinoTNC generates its own preamble.")
@@ -1139,64 +1301,92 @@ def main(argv: Optional[list[str]] = None) -> int:
     if args.auto_tx:
         args.ptt = "always"
 
-    # Resolve codec + per-codec parameter.
-    raw_bps = NINOTNC_MODE_BPS.get(args.mode)
-    if args.codec == "auto":
-        codec_name, auto_param = auto_pick_codec(args.mode)
-        logging.info(
-            "auto codec: %s for mode %d (%s raw channel bps)",
-            codec_name, args.mode, raw_bps if raw_bps is not None else "unknown",
-        )
-    else:
-        codec_name = args.codec
-        auto_param = (
-            auto_opus_bitrate(args.mode) if codec_name == "opus"
-            else auto_codec2_mode(args.mode)
-        )
-
-    if codec_name == "opus":
-        codec_param = args.bitrate if args.bitrate is not None else auto_param
-        if codec_param < 4000:
-            # Opus accepts down to 500 bps and shifts into SILK narrowband,
-            # but quality falls off a cliff below ~4 kbps. 6 kbps is the
-            # conventional "clean voice" floor; 4-6 kbps still intelligible.
-            logging.warning(
-                "Opus bitrate %d bps is well below the practical voice "
-                "floor (~4000 bps); speech may not be intelligible",
-                codec_param,
-            )
-    else:  # codec2
-        codec_param = args.codec2_mode if args.codec2_mode is not None else auto_param
-        if raw_bps is not None and codec_param > raw_bps * 0.5:
-            logging.warning(
-                "Codec2 %d bps uses >50%% of mode %d's %d bps raw channel; "
-                "expect dropouts under any framing overhead",
-                codec_param, args.mode, raw_bps,
-            )
-
-    try:
-        codec = build_codec(codec_name, codec_param)
-    except RuntimeError as e:
-        print(str(e), file=sys.stderr)
-        return 1
-    logging.info("codec: %s (%d ms frame)", codec.name, codec.frame_duration_ms)
-
-    if args.mode not in RELIABLE_MODES:
-        logging.warning(
-            "mode %d is below the 90%%-RX-coverage bar in closed-loop testing -- "
-            "expect dropped speech or silence. Use mode 1-5 for actual voice.",
-            args.mode,
-        )
-
-    if args.frames_per_packet is None:
-        args.frames_per_packet = max(1, 200 // codec.frame_duration_ms)
-
     # Open serial port. Short read timeout so the rx loop can poll the stop flag.
     ser = serial.Serial(args.port, baudrate=args.baud, timeout=0.1, write_timeout=2.0)
     try:
-        if not args.no_set_mode:
+        # --mode auto: sit on the control channel until an ID frame arrives,
+        # then adopt its audio mode + codec + bitrate.
+        was_auto = args.mode == "auto"
+        if was_auto:
+            src, mode, codec_name_rx, codec_param_rx = rx_auto_listen(
+                ser, args.auto_listen_mode, args.txdelay_ms, args.persist, args.slottime_ms,
+            )
+            logging.info(
+                "auto: ID from %s -> NinoTNC mode %d, codec %s %d bps",
+                src, mode, codec_name_rx, codec_param_rx,
+            )
+            args.mode = mode
+            args.codec = codec_name_rx
+            if codec_name_rx == "opus":
+                args.bitrate = codec_param_rx
+            else:
+                args.codec2_mode = codec_param_rx
+
+        # Resolve codec + per-codec parameter.
+        raw_bps = NINOTNC_MODE_BPS.get(args.mode)
+        if args.codec == "auto":
+            codec_name, auto_param = auto_pick_codec(args.mode)
+            logging.info(
+                "auto codec: %s for mode %d (%s raw channel bps)",
+                codec_name, args.mode, raw_bps if raw_bps is not None else "unknown",
+            )
+        else:
+            codec_name = args.codec
+            auto_param = (
+                auto_opus_bitrate(args.mode) if codec_name == "opus"
+                else auto_codec2_mode(args.mode)
+            )
+
+        if codec_name == "opus":
+            codec_param = args.bitrate if args.bitrate is not None else auto_param
+            if codec_param < 4000:
+                logging.warning(
+                    "Opus bitrate %d bps is well below the practical voice "
+                    "floor (~4000 bps); speech may not be intelligible",
+                    codec_param,
+                )
+        else:  # codec2
+            codec_param = args.codec2_mode if args.codec2_mode is not None else auto_param
+            if raw_bps is not None and codec_param > raw_bps * 0.5:
+                logging.warning(
+                    "Codec2 %d bps uses >50%% of mode %d's %d bps raw channel; "
+                    "expect dropouts under any framing overhead",
+                    codec_param, args.mode, raw_bps,
+                )
+
+        try:
+            codec = build_codec(codec_name, codec_param)
+        except RuntimeError as e:
+            print(str(e), file=sys.stderr)
+            return 1
+        logging.info("codec: %s (%d ms frame)", codec.name, codec.frame_duration_ms)
+
+        if args.mode not in RELIABLE_MODES:
+            logging.warning(
+                "mode %d is below the 90%%-RX-coverage bar in closed-loop testing -- "
+                "expect dropped speech or silence. Use mode 1-5 for actual voice.",
+                args.mode,
+            )
+
+        if args.frames_per_packet is None:
+            args.frames_per_packet = max(1, 200 // codec.frame_duration_ms)
+
+        # SETHW the modem to the audio mode.
+        # Three paths:
+        #   --callsign  -> announce on --auto-listen-mode first, then SETHW audio
+        #   --mode auto -> we already SETHW'd to the control mode during listen;
+        #                  now flip to the announced audio mode
+        #   otherwise   -> straight SETHW to args.mode
+        if args.no_set_mode:
+            pass
+        elif args.callsign and not was_auto:
+            tx_announce_mode(
+                ser, args.callsign, args.mode, codec_name, codec_param,
+                args.auto_listen_mode, args.txdelay_ms, args.persist, args.slottime_ms,
+            )
+        else:
             send_kiss_setup(ser, args.mode, args.txdelay_ms, args.persist, args.slottime_ms)
-            time.sleep(0.15)  # let modem settle after SETHW (was 0.5; empirically 0.1+ works)
+            time.sleep(0.15)
 
         source = build_source(args.input, args.input_device)
         sink = build_sink(args.output, args.output_device)

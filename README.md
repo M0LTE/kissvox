@@ -37,6 +37,13 @@ speakers  ←  Opus decode  ←  KISS Data frames  ←  NinoTNC  ←  radio RX
   packet in a UI frame.
 - **Half-duplex**: PTT via the space bar (`pynput`). The NinoTNC keys
   the radio's PTT line for us.
+- **Auto-mode handshake**: pass `--callsign M0LTE` on the TX side and
+  `--mode auto` on the RX side. TX briefly switches the NinoTNC to mode
+  6 (1200 AFSK AX.25), sends an AX.25 UI frame announcing its callsign
+  + audio mode + codec, then switches to the audio mode and starts
+  sending. RX in `--mode auto` sits on mode 6, parses the announce, and
+  hops to whatever mode/codec was advertised. No out-of-band
+  coordination needed.
 
 ## Quick start
 
@@ -80,6 +87,28 @@ python voice_relay.py --port COM8 --input mic --output speaker
 Hold **space** on PC A to transmit. Release to listen. Audio comes out
 of PC B's speakers. Vice versa.
 
+### Auto-mode handshake (TX picks the mode, RX adopts it)
+
+TX side announces its callsign + chosen audio mode on NinoTNC mode 6
+(AX.25 UI frame); RX in `--mode auto` listens on mode 6 and hops to
+match. No out-of-band coordination.
+
+PC A (TX, mode 4 with Opus 4500):
+
+```sh
+python voice_relay.py --port COM6 --mode 4 --callsign M0LTE \
+  --input mic --output null
+```
+
+PC B (RX, autodetect):
+
+```sh
+python voice_relay.py --port COM8 --mode auto \
+  --input null --output speaker
+```
+
+RX log will show e.g. `auto: ID from M0LTE -> NinoTNC mode 4, codec opus 4500 bps`.
+
 ### Closed-loop self-test (one PC, both modems on the audio cross-wire)
 
 ```sh
@@ -99,7 +128,14 @@ RX stats (frames received, sequence-number gaps).
 ```
 --port PORT              serial port (e.g. COM6, /dev/ttyACM0) [required]
 --baud BAUD              serial baud (default 57600)
---mode N                 NinoTNC mode 0-15 (default 1 = 19200 4FSK)
+--mode N                 NinoTNC mode 0-15 (default 1 = 19200 4FSK), or
+                         'auto' to listen for an ID frame on
+                         --auto-listen-mode and adopt its settings
+--callsign CALL          On TX, announce mode+codec on --auto-listen-mode
+                         as an AX.25 UI frame (callsign in the src field)
+                         before sending audio. Lets the RX run --mode auto.
+--auto-listen-mode N     NinoTNC mode for the ID/mode announce channel
+                         (default 6 = 1200 AFSK AX.25)
 --no-set-mode            skip sending SETHW at startup
 --txdelay-ms MS          KISS TXDELAY, ms (default 0; NinoTNC self-preambles)
 --persist N              KISS PERSIST 0-255 (default 255 ≈ p=1.0)
